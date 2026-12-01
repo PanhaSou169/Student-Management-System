@@ -1,0 +1,1 @@
+var API_BASE = String(window.SMS_API_BASE || '').trim().replace(/\/+$/, '');
