@@ -1,1007 +1,420 @@
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
-import java.net.InetAddress;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureRandom;
 import java.sql.SQLException;
-import java.time.Clock;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /*
- * Web server + REST API for the Student Management System (MySQL).
- *
- * Files in the SAME folder:
- *   StudentManagementSystem.java   (core classes + console app - unchanged)
- *   ClassroomService.java          (attendance / assignments / announcements)
- *   ClassroomApi.java              (their HTTP routes)
- *   ApiServer.java                 (this file)
- *   index.html  app.js  features.js
- *
- * Compile:   javac -cp ".:mysql-connector-j.jar" *.java      (Windows: use ; instead of :)
- * Run:       java  -cp ".:mysql-connector-j.jar" ApiServer
- * Open:      http://localhost:8080
- *
- * Auth: POST /api/login returns a random bearer token. Every other request must send
- * "Authorization: Bearer <token>". The user is looked up on EVERY call, so role changes and
- * deletions take effect immediately. All permission checks are done here on the server.
+ * =====================================================================
+ *  HTTP layer: server + router + static files + ROUTES
+ * =====================================================================
  */
-public class ApiServer {
-    static final String VERSION = "3.0.0-sms";
+final class Api {
+    private static final int MAX_BODY = 1_000_000;
 
-    static final int PORT = Integer.parseInt(env("PORT", "8080"));
-    static final boolean ONLINE = System.getenv("PORT") != null
-            && !"true".equalsIgnoreCase(System.getenv("SMS_LOCAL_RUN"));
-    static final boolean LOG_REQUESTS = "true".equalsIgnoreCase(env("SMS_LOG_REQUESTS", "false"));
-    static final long SESSION_MS = 8 * 60 * 60 * 1000L;
-    static final SecureRandom RANDOM = new SecureRandom();
-    static final Scanner IN = new Scanner(System.in);
+    // ---------- tiny framework ----------
 
-    /** Files the static handler is allowed to serve. */
-    static final Set<String> STATIC_EXT = Set.of("html", "js", "css", "ico", "svg", "png", "woff2");
-
-    /** Login rate limit: 10 attempts per minute per IP. */
-    static final int LOGIN_RATE_LIMIT = 10;
-    static final long LOGIN_WINDOW_MS = 60_000L;
-    static final Map<String, Deque<Long>> loginHits = new ConcurrentHashMap<>();
-
-    static String env(String name, String fallback) {
-        String v = System.getenv(name);
-        return v == null || v.isBlank() ? fallback : v;
+    record Ctx(HttpExchange ex, User user, String token, Map<String, String> path,
+               Map<String, String> query, Map<String, Object> body) {
+        String q(String k) { String v = query.get(k); return v == null ? "" : v; }
+        String p(String k) { return path.get(k); }
+        String s(String k) { return Json.str(body, k); }
+        double n(String k, double fallback) { return Json.num(body, k, fallback); }
+        long id() {
+            try { return Long.parseLong(path.get("id")); }
+            catch (NumberFormatException e) { throw new IllegalArgumentException("Bad id."); }
+        }
     }
 
-    record Session(String userId, long expires) {}
-
-    static final Map<String, Session> sessions = new ConcurrentHashMap<>();
-
-    static class ApiException extends RuntimeException {
-        final int status;
-        ApiException(int status, String message) { super(message); this.status = status; }
+    record Resp(int status, String type, byte[] body, Map<String, String> headers) {
+        static Resp json(int status, Object o) {
+            return new Resp(status, "application/json; charset=utf-8",
+                    Json.write(o).getBytes(StandardCharsets.UTF_8), Map.of());
+        }
     }
 
-    static Database db;
-    static CsvStore csvStore;
-    static AuthService auth;
-    static SchoolService school;
-    static ClassroomService classroom;
+    interface Handler { Object handle(Ctx c) throws Exception; }
 
-    // ================================================================
-    //  Start-up
-    // ================================================================
-    /** true when the database is connected and every service is created */
-    static volatile boolean ready = false;
-    /** the reason the server could not start (shown at /api/health so you can read it in the browser) */
-    static volatile String startupError = null;
+    private record Route(String method, Pattern pattern, List<String> names, boolean auth, Handler handler) {}
 
-    public static void main(String[] args) throws Exception {
-        // 1) Open the web port FIRST. Hosts (Railway, Render ...) then see the app is alive,
-        //    and any startup problem is readable at /api/health instead of a blank "502".
-        InetSocketAddress address = ONLINE
-                ? new InetSocketAddress(PORT)
-                : new InetSocketAddress(InetAddress.getLoopbackAddress(), PORT);
-        HttpServer server = HttpServer.create(address, 0);
-        server.createContext("/api/", ApiServer::handleApi);
-        server.createContext("/", ApiServer::handleStatic);
-        server.setExecutor(Executors.newSingleThreadExecutor()); // one request at a time = safe DB access
+    private final List<Route> routes = new ArrayList<>();
+    private final Object dbLock = new Object();
+    private final Database db;
+    private final AuthService auth;
+    private final SchoolService school;
+    private final FeatureService features;
+    private final SessionStore sessions;
+    private final Path publicDir;
+    private final String allowedOrigin;
+
+    Api(Database db, AuthService auth, SchoolService school, FeatureService features,
+        SessionStore sessions, Path publicDir, String allowedOrigin) {
+        this.db = db; this.auth = auth; this.school = school; this.features = features;
+        this.sessions = sessions; this.publicDir = publicDir; this.allowedOrigin = allowedOrigin;
+        registerRoutes();
+    }
+
+    private void add(String method, String path, boolean authRequired, Handler h) {
+        List<String> names = new ArrayList<>();
+        Matcher m = Pattern.compile("\\{(\\w+)}").matcher(path);
+        StringBuilder rx = new StringBuilder();
+        while (m.find()) {
+            names.add(m.group(1));
+            m.appendReplacement(rx, "([^/]+)");
+        }
+        m.appendTail(rx);
+        routes.add(new Route(method, Pattern.compile("^" + rx + "/?$"), names, authRequired, h));
+    }
+
+    private static User need(Ctx c, String... roles) {
+        for (String r : roles) if (c.user().is(r)) return c.user();
+        throw new SecurityException("You are not allowed to do this.");
+    }
+
+    private static Map<String, Object> map(Object... kv) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) m.put((String) kv[i], kv[i + 1]);
+        return m;
+    }
+
+    // =================================================================
+    //  ROUTES  (add new endpoints here)
+    // =================================================================
+    private void registerRoutes() {
+        // ----- public -----
+        add("GET", "/api", false, c -> map("name", "Student Management API", "status", "ok"));
+        add("GET", "/api/health", false, c -> map("status", "ok", "db", true, "time", System.currentTimeMillis()));
+
+        add("POST", "/api/login", false, c -> {
+            String id = c.s("id"), pw = c.s("password");
+            if (id == null || id.isBlank() || pw == null || pw.isEmpty())
+                throw new IllegalArgumentException("Enter your User ID and password.");
+            AuthService.LoginResult r = auth.login(id, pw);
+            switch (r.status()) {
+                case OK -> {
+                    return map("token", sessions.create(r.user().id()), "user", r.user());
+                }
+                case LOCKED -> {
+                    return new Resp(423, "application/json; charset=utf-8", Json.write(map("error",
+                            "This account is locked for " + AuthService.lockMinutes() + " minutes.")).getBytes(StandardCharsets.UTF_8), Map.of());
+                }
+                default -> {
+                    return new Resp(401, "application/json; charset=utf-8", Json.write(map("error",
+                            "Wrong ID or password.")).getBytes(StandardCharsets.UTF_8), Map.of());
+                }
+            }
+        });
+
+        // ----- me -----
+        add("POST", "/api/logout", true, c -> { sessions.delete(c.token()); return map("ok", true); });
+        add("GET", "/api/me", true, c -> c.user());
+        add("POST", "/api/me/password", true, c -> {
+            auth.changePassword(c.user(), c.s("oldPassword") == null ? "" : c.s("oldPassword"),
+                    c.s("newPassword") == null ? "" : c.s("newPassword"));
+            return map("ok", true);
+        });
+        add("GET", "/api/dashboard", true, c -> features.dashboard(c.user()));
+
+        // ----- users -----
+        add("GET", "/api/users", true, c -> {
+            if (c.user().is("STUDENT")) throw new SecurityException("You are not allowed to do this.");
+            boolean studentsOnly = c.user().is("TEACHER");
+            String q = c.q("q").trim();
+            if (!q.isEmpty()) return school.search(q, studentsOnly);
+            return studentsOnly ? school.students() : school.allUsers();
+        });
+        add("POST", "/api/users", true, c -> {
+            User me = need(c, "ADMIN");
+            String role = c.s("role") == null ? "" : c.s("role").trim().toUpperCase();
+            String id = auth.createUser(me.id(), role, c.s("name"), c.s("subject"),
+                    c.s("password") == null ? "" : c.s("password"));
+            if (role.equals("TEACHER") && c.s("subject") != null) school.ensureSubject(c.s("subject"));
+            return map("id", id);
+        });
+        add("PUT", "/api/users/{id}", true, c -> {
+            school.updateUser(c.user(), c.p("id"), c.s("name"), c.s("subject"));
+            if (c.s("subject") != null && !c.s("subject").isBlank()) school.ensureSubject(c.s("subject"));
+            return map("ok", true);
+        });
+        add("DELETE", "/api/users/{id}", true, c -> { school.deleteUser(c.user(), c.p("id")); return map("ok", true); });
+        add("POST", "/api/users/{id}/reset-password", true, c -> {
+            auth.resetPassword(c.user(), c.p("id"), c.s("password") == null ? "" : c.s("password"));
+            return map("ok", true);
+        });
+
+        // ----- subjects -----
+        add("GET", "/api/subjects", true, c -> {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (String[] s : school.subjects()) out.add(map("name", s[0], "credits", Double.parseDouble(s[1])));
+            return out;
+        });
+        add("PUT", "/api/subjects", true, c -> {
+            if (c.s("name") == null || c.s("name").isBlank()) throw new IllegalArgumentException("Subject name is required.");
+            school.setSubjectCredits(c.user(), c.s("name"), c.n("credits", Double.NaN));
+            return map("ok", true);
+        });
+
+        // ----- grades -----
+        add("GET", "/api/students/{id}/grades", true, c -> {
+            String sid = c.p("id");
+            List<GradeComponent> comps = school.listComponents(c.user(), sid, null);
+            User student = school.find(sid).orElseThrow(() -> new IllegalArgumentException("Student not found."));
+            List<SubjectGrade> subjects = school.getAllSubjectGrades(c.user(), sid);
+            double avg = subjects.stream().mapToDouble(SubjectGrade::score).average().orElse(Double.NaN);
+            double credits = subjects.stream().mapToDouble(SubjectGrade::credits).sum();
+            return map("student", student, "components", comps, "subjects", subjects,
+                    "average", avg, "gpa", school.gpaOf(subjects), "credits", credits);
+        });
+        add("GET", "/api/students/{id}/transcript", true, c -> map("text", school.transcript(c.user(), c.p("id"))));
+        add("POST", "/api/grades", true, c -> {
+            school.addComponent(c.user(), c.s("studentId") == null ? "" : c.s("studentId"), c.s("subject"),
+                    c.s("component"), c.n("score", Double.NaN), c.n("weight", 1.0), c.s("comment"));
+            return map("ok", true);
+        });
+        add("PUT", "/api/grades", true, c -> {
+            school.updateComponent(c.user(), c.s("studentId") == null ? "" : c.s("studentId"), c.s("subject"),
+                    c.s("component"), c.n("score", Double.NaN), c.n("weight", 1.0), c.s("comment"));
+            return map("ok", true);
+        });
+        add("DELETE", "/api/grades", true, c -> {
+            String comp = c.q("component");
+            if (comp.isBlank()) school.deleteSubjectGrade(c.user(), c.q("studentId"), c.q("subject"));
+            else school.deleteComponent(c.user(), c.q("studentId"), c.q("subject"), comp);
+            return map("ok", true);
+        });
+
+        // ----- rankings + stats -----
+        add("GET", "/api/leaderboard", true, c -> {
+            boolean limited = c.user().is("STUDENT");
+            return map("limited", limited, "entries", limited ? school.topN(c.user(), 5) : school.leaderboard(c.user()));
+        });
+        add("GET", "/api/my-rank", true, c -> {
+            need(c, "STUDENT");
+            return map("rank", school.rankOf(c.user(), c.user().id()).orElse(null));
+        });
+        add("GET", "/api/honor-roll", true, c -> {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (StudentRank r : school.honorRoll(c.user()))
+                out.add(map("rank", r.rank(), "studentId", r.studentId(), "name", r.name(), "average", r.average(),
+                        "gpa", r.gpa(), "subjectCount", r.subjectCount(), "deansList", r.average() >= Config.DEAN_LIST_MIN));
+            return out;
+        });
+        add("GET", "/api/failing", true, c -> school.failingStudents(c.user()));
+        add("GET", "/api/stats", true, c -> school.classStats(c.user()));
+
+        // ----- admin tools -----
+        add("GET", "/api/audit", true, c -> {
+            int limit = 50;
+            try { if (!c.q("limit").isBlank()) limit = Math.max(1, Math.min(500, Integer.parseInt(c.q("limit")))); }
+            catch (NumberFormatException ignored) {}
+            return map("lines", school.auditTrail(c.user(), limit));
+        });
+        add("GET", "/api/export/grades.csv", true, c -> {
+            Path f = school.exportCsv(c.user());
+            return new Resp(200, "text/csv; charset=utf-8", Files.readAllBytes(f),
+                    Map.of("Content-Disposition", "attachment; filename=\"grades.csv\""));
+        });
+        add("GET", "/api/backup", true, c -> {
+            Path f = school.backup(c.user());
+            return new Resp(200, "text/plain; charset=utf-8", Files.readAllBytes(f),
+                    Map.of("Content-Disposition", "attachment; filename=\"" + f.getFileName() + "\""));
+        });
+
+        // ----- attendance -----
+        add("GET", "/api/attendance", true, c -> features.roster(c.user(), c.q("subject"), c.q("date")));
+        add("POST", "/api/attendance", true, c -> {
+            Object recs = c.body().get("records");
+            int n = features.saveAttendance(c.user(), c.s("subject"), c.s("date"),
+                    recs instanceof List<?> l ? l : List.of());
+            return map("saved", n);
+        });
+        add("GET", "/api/students/{id}/attendance", true, c -> features.studentAttendance(c.user(), c.p("id")));
+
+        // ----- assignments -----
+        add("GET", "/api/assignments", true, c -> features.assignments(c.user(), c.q("subject")));
+        add("POST", "/api/assignments", true, c -> {
+            need(c, "ADMIN", "TEACHER");
+            String subject = c.user().is("TEACHER") ? c.user().subject() : c.s("subject");
+            return map("id", features.createAssignment(c.user(), subject, c.s("title"), c.s("description"),
+                    c.s("dueDate"), c.n("maxScore", 100)));
+        });
+        add("PUT", "/api/assignments/{id}", true, c -> {
+            features.updateAssignment(c.user(), c.id(), c.s("title"), c.s("description"), c.s("dueDate"), c.n("maxScore", 100));
+            return map("ok", true);
+        });
+        add("DELETE", "/api/assignments/{id}", true, c -> { features.deleteAssignment(c.user(), c.id()); return map("ok", true); });
+        add("POST", "/api/assignments/{id}/submit", true, c -> features.submit(c.user(), c.id(), c.s("content")));
+        add("GET", "/api/assignments/{id}/submissions", true, c -> features.submissions(c.user(), c.id()));
+        add("POST", "/api/assignments/{id}/grade", true, c -> {
+            features.gradeSubmission(c.user(), c.id(), c.s("studentId") == null ? "" : c.s("studentId"),
+                    c.n("score", Double.NaN), c.s("feedback"));
+            return map("ok", true);
+        });
+
+        // ----- announcements -----
+        add("GET", "/api/announcements", true, c -> {
+            int limit = 50;
+            try { if (!c.q("limit").isBlank()) limit = Integer.parseInt(c.q("limit")); } catch (NumberFormatException ignored) {}
+            return features.announcements(c.user(), limit);
+        });
+        add("POST", "/api/announcements", true, c ->
+                map("id", features.postAnnouncement(c.user(), c.s("title"), c.s("body"), c.s("audience"))));
+        add("DELETE", "/api/announcements/{id}", true, c -> { features.deleteAnnouncement(c.user(), c.id()); return map("ok", true); });
+    }
+
+    // =================================================================
+    //  Server
+    // =================================================================
+    void start(int port) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        server.createContext("/", this::handle);
+        server.setExecutor(Executors.newFixedThreadPool(8));
         server.start();
-        System.out.println("Web server listening on port " + PORT
-                + (ONLINE ? " (all addresses)" : "  ->  http://localhost:" + PORT));
+    }
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            server.stop(0);
-            try { syncCsv(); } catch (Exception ignored) {}
-            try { if (db != null) db.close(); } catch (Exception ignored) {}
-        }));
-
-        // 2) Connect to MySQL and create the services.
+    private void handle(HttpExchange ex) throws IOException {
+        Resp resp;
         try {
-            init();
-            ready = true;
-            System.out.println("Ready. Server running" + (ONLINE ? "." : " -> http://localhost:" + PORT + "   (Ctrl+C to stop)"));
-            if (!ONLINE && "true".equalsIgnoreCase(System.getenv("SMS_OPEN_BROWSER")))
-                openBrowser();
-        } catch (Exception e) {
-            startupError = e.getMessage() == null ? e.toString() : e.getMessage();
-            System.err.println("ERROR: " + startupError);
-            if (!ONLINE) {
-                server.stop(0);
-                System.exit(1);
-            }
-            // on a host: stay up so the message is visible at /api/health
-            e.printStackTrace();
+            resp = dispatch(ex);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            resp = Resp.json(500, map("error", "Internal server error."));
         }
+        send(ex, resp);
     }
 
-    static void openBrowser() {
-        String url = "http://localhost:" + PORT + "/";
-        if (!java.awt.Desktop.isDesktopSupported()) {
-            System.out.println("Could not open a browser automatically. Open " + url);
-            return;
-        }
-        try {
-            java.awt.Desktop.getDesktop().browse(java.net.URI.create(url));
-        } catch (IOException | UnsupportedOperationException e) {
-            System.err.println("Could not open a browser automatically: " + e.getMessage());
-            System.out.println("Open " + url);
-        }
-    }
+    private Resp dispatch(HttpExchange ex) throws IOException {
+        String method = ex.getRequestMethod().toUpperCase();
+        String path = ex.getRequestURI().getPath();
+        if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
 
-    static String firstNonBlank(String... values) {
-        for (String v : values) if (v != null && !v.isBlank()) return v;
-        return null;
-    }
+        if (method.equals("OPTIONS")) return new Resp(204, "text/plain", new byte[0], Map.of());
 
-    static void init() throws Exception {
-        Clock clock = Clock.systemDefaultZone();
-
-        // ---- database settings: SMS_* variables win, then MYSQL_URL / DATABASE_URL, then MYSQLHOST ... ----
-        String dbUrl = firstNonBlank(System.getenv("SMS_DB_URL"));
-        String dbUser = firstNonBlank(System.getenv("SMS_DB_USER"));
-        String dbPassword = System.getenv("SMS_DB_PASSWORD");
-        String dbName = firstNonBlank(System.getenv("SMS_DB_NAME"));
-
-        String mysqlUrl = firstNonBlank(System.getenv("MYSQL_URL"), System.getenv("DATABASE_URL"));
-        if (dbUrl == null && mysqlUrl != null && mysqlUrl.startsWith("mysql://")) {
-            java.net.URI u = java.net.URI.create(mysqlUrl);
-            dbUrl = "jdbc:mysql://" + u.getHost() + ":" + (u.getPort() < 0 ? 3306 : u.getPort()) + "/";
-            if (u.getUserInfo() != null) {
-                String[] ui = u.getUserInfo().split(":", 2);
-                if (dbUser == null) dbUser = URLDecoder.decode(ui[0], StandardCharsets.UTF_8);
-                if (dbPassword == null && ui.length > 1) dbPassword = URLDecoder.decode(ui[1], StandardCharsets.UTF_8);
-            }
-            if (dbName == null && u.getPath() != null && u.getPath().length() > 1) dbName = u.getPath().substring(1);
-        } else if (dbUrl == null && System.getenv("MYSQLHOST") != null) {
-            dbUrl = "jdbc:mysql://" + System.getenv("MYSQLHOST") + ":" + env("MYSQLPORT", "3306") + "/";
-            if (dbUser == null) dbUser = firstNonBlank(System.getenv("MYSQLUSER"));
-            if (dbPassword == null) dbPassword = System.getenv("MYSQLPASSWORD");
-            if (dbName == null) dbName = firstNonBlank(System.getenv("MYSQLDATABASE"));
-        }
-        if (dbUrl == null) dbUrl = Config.DB_SERVER_URL;
-        if (!dbUrl.endsWith("/")) dbUrl += "/";
-        if (dbUser == null) dbUser = Config.DB_USER;
-        if (dbName == null) dbName = Config.DB_NAME;
-
-        if (dbPassword == null) {
-            if (ONLINE)
-                throw new IllegalStateException("No MySQL password. Add the variable MYSQL_URL "
-                        + "(= ${{MySQL.MYSQL_URL}} on Railway) or SMS_DB_PASSWORD to this service.");
-            dbPassword = readSecret("MySQL password for user '" + dbUser + "': ");
+        if (!(path.equals("/api") || path.startsWith("/api/"))) {
+            if (!method.equals("GET") && !method.equals("HEAD")) return Resp.json(405, map("error", "Method not allowed."));
+            return serveStatic(path);
         }
 
-        // ---- connect (a host's MySQL may still be starting: try up to 10 times) ----
-        SQLException last = null;
-        for (int attempt = 1; attempt <= 10 && db == null; attempt++) {
+        // find route
+        Route matched = null;
+        Matcher mm = null;
+        boolean pathExists = false;
+        for (Route r : routes) {
+            Matcher m = r.pattern().matcher(path);
+            if (!m.matches()) continue;
+            pathExists = true;
+            if (r.method().equals(method)) { matched = r; mm = m; break; }
+        }
+        if (matched == null) {
+            return pathExists ? Resp.json(405, map("error", "Method not allowed: " + method + " " + path))
+                              : Resp.json(404, map("error", "Not found: " + method + " " + path));
+        }
+
+        Map<String, String> pathVars = new LinkedHashMap<>();
+        for (int i = 0; i < matched.names().size(); i++)
+            pathVars.put(matched.names().get(i), URLDecoder.decode(mm.group(i + 1), StandardCharsets.UTF_8));
+        Map<String, String> query = parseQuery(ex.getRequestURI().getRawQuery());
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        if (!method.equals("GET") && !method.equals("HEAD")) {
+            byte[] raw = ex.getRequestBody().readNBytes(MAX_BODY + 1);
+            if (raw.length > MAX_BODY) return Resp.json(413, map("error", "Request is too large."));
+            try { body = Json.parseObject(new String(raw, StandardCharsets.UTF_8)); }
+            catch (IllegalArgumentException e) { return Resp.json(400, map("error", e.getMessage())); }
+        }
+
+        String header = ex.getRequestHeaders().getFirst("Authorization");
+        String token = header != null && header.regionMatches(true, 0, "Bearer ", 0, 7) ? header.substring(7).trim() : null;
+
+        synchronized (dbLock) {   // one JDBC connection -> one request at a time
             try {
-                db = new Database(dbUrl, dbUser, dbPassword, dbName);
+                db.ensureConnected();
             } catch (SQLException e) {
-                last = e;
-                System.err.println("MySQL not ready (try " + attempt + "/10) at " + dbUrl + dbName
-                        + " as '" + dbUser + "': " + e.getMessage());
-                if (!ONLINE) break;
-                Thread.sleep(3000);
+                System.out.println("Database unavailable: " + e.getMessage());
+                return Resp.json(503, map("error", "Database is not reachable. Check the MySQL settings of the backend."));
             }
-        }
-        if (db == null)
-            throw new IllegalStateException("Cannot connect to MySQL at " + dbUrl + dbName + " as '" + dbUser
-                    + "': " + (last == null ? "unknown error" : last.getMessage()));
-
-        Path dataDir = Path.of(env("SMS_DATA_DIR", "data"));
-        csvStore = new CsvStore(dataDir);
-        AuditLog audit = new AuditLog(db, clock);
-        auth = new AuthService(db, clock, audit);
-        school = new SchoolService(db, clock, audit);
-        classroom = new ClassroomService(db, clock, audit, school); // creates its tables automatically
-
-        System.out.println("API:       " + VERSION);
-        System.out.println("SQL:       " + dbUrl + dbName);
-        System.out.println("CSV files: " + csvStore.directory());
-
-        if (!auth.hasAdmin() && csvStore.hasData()) {
-            if ("true".equalsIgnoreCase(System.getenv("SMS_IMPORT_CSV"))) {
-                try { csvStore.importAll(db); System.out.println("Imported from CSV."); }
-                catch (Exception e) { System.out.println("CSV import failed: " + e.getMessage()); }
-            } else if (!ONLINE) {
-                System.out.print("Detected existing CSV data. Import it? (y/n): ");
-                if (IN.nextLine().trim().equalsIgnoreCase("y")) {
-                    try { csvStore.importAll(db); }
-                    catch (Exception e) { System.out.println("Import failed: " + e.getMessage()); }
-                }
-            }
-        }
-        if (!auth.hasAdmin()) {
-            if (ONLINE && System.getenv("SMS_ADMIN_PASSWORD") == null)
-                throw new IllegalStateException("No admin account exists yet. Add the variable SMS_ADMIN_PASSWORD "
-                        + "(8+ characters with a letter and a digit) to this service; the server creates admin A001 from it.");
-            firstRunSetup();
-        }
-        syncCsv();
-    }
-
-    static void firstRunSetup() {
-        String envPassword = System.getenv("SMS_ADMIN_PASSWORD");
-        if (envPassword != null) {
-            String id = auth.createUser("setup", "ADMIN", env("SMS_ADMIN_NAME", "Administrator"), null, envPassword);
-            System.out.println("Admin created. Login ID: " + id
-                    + " (now remove SMS_ADMIN_PASSWORD from the host settings)");
-            syncCsv();
-            return;
-        }
-        System.out.println("=== FIRST-TIME SETUP: create the admin account ===");
-        while (true) {
-            System.out.print("Admin name: ");
-            String name = IN.nextLine().trim();
-            String password = readSecret("Admin password (8+ chars, letter + digit): ");
             try {
-                String id = auth.createUser("setup", "ADMIN", name, null, password);
-                System.out.println("Admin created. Your login ID is " + id);
-                syncCsv();
-                return;
+                User user = null;
+                if (matched.auth()) {
+                    user = sessions.find(token).orElse(null);
+                    if (user == null) return Resp.json(401, map("error", "Session expired. Please sign in again."));
+                }
+                Object result = matched.handler().handle(new Ctx(ex, user, token, pathVars, query, body));
+                return result instanceof Resp r ? r : Resp.json(200, result);
             } catch (IllegalArgumentException e) {
-                System.out.println(e.getMessage());
+                return Resp.json(400, map("error", e.getMessage()));
+            } catch (SecurityException e) {
+                return Resp.json(403, map("error", e.getMessage()));
+            } catch (NotFoundException e) {
+                return Resp.json(404, map("error", e.getMessage()));
+            } catch (Exception e) {
+                e.printStackTrace();
+                return Resp.json(500, map("error", "Internal server error."));
             }
         }
     }
 
-    static String readSecret(String prompt) {
-        java.io.Console c = System.console();
-        if (c != null) return new String(c.readPassword(prompt));
-        System.out.print(prompt);
-        return IN.nextLine();
-    }
-
-    // ================================================================
-    //  Dual-storage helpers
-    // ================================================================
-    static void syncCsv() {
-        if (db == null || csvStore == null) return;
-        try { csvStore.exportAll(db); }
-        catch (Exception e) { System.err.println("CSV sync failed: " + e.getMessage()); }
-    }
-
-    static void mutate(Runnable action) {
-        action.run();
-        syncCsv();
-    }
-
-    /** Students may only touch their own records; staff may touch anyone's. */
-    static void requireSelfOrStaff(User me, String studentId) {
-        if (me.is("STUDENT") && !me.id().equalsIgnoreCase(studentId.trim()))
-            throw new ApiException(403, "Students can only see their own data.");
-    }
-
-    static void requireStaff(User me) {
-        if (me.is("STUDENT")) throw new ApiException(403, "Not allowed.");
-    }
-
-    // ================================================================
-    //  HTTP entry point
-    // ================================================================
-    static void handleApi(HttpExchange ex) throws IOException {
-        long start = System.currentTimeMillis();
-        int code = 200;
-        try {
-            cors(ex);
-            String method = ex.getRequestMethod();
-            if (method.equals("OPTIONS")) { ex.sendResponseHeaders(204, -1); code = 204; return; }
-
-            String full = ex.getRequestURI().getPath();
-            if (!full.startsWith("/api")) throw new ApiException(404, "Not found.");
-            String path = full.length() > 4 ? full.substring(4) : "/";
-            Map<String, String> q = query(ex.getRequestURI().getRawQuery());
-
-            // ---- no login needed ----
-            if (method.equals("GET") && path.equals("/health")) {
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("status", ready ? "OK" : startupError != null ? "ERROR" : "STARTING");
-                m.put("version", VERSION);
-                m.put("time", System.currentTimeMillis());
-                if (!ready) m.put("message", startupError != null ? startupError : "Server is starting, try again in a few seconds.");
-                json(ex, 200, m); return;
-            }
-            if (!ready)
-                throw new ApiException(503, startupError != null
-                        ? "Server could not start: " + startupError
-                        : "Server is starting, try again in a few seconds.");
-            if (method.equals("POST") && path.equals("/login")) { login(ex); return; }
-
-            User me = authenticate(ex);
-
-            // ---- logout / me ----
-            if (method.equals("POST") && path.equals("/logout")) {
-                sessions.remove(token(ex)); ok(ex); return;
-            }
-            if (method.equals("GET") && path.equals("/me")) {
-                json(ex, 200, userToMap(me)); return;
-            }
-
-            // ---- dashboard numbers (admin) ----
-            if (method.equals("GET") && path.equals("/summary")) {
-                if (!me.is("ADMIN")) throw new ApiException(403, "Admin only.");
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("students", count("SELECT COUNT(*) FROM users WHERE role = 'STUDENT'"));
-                m.put("teachers", count("SELECT COUNT(*) FROM users WHERE role = 'TEACHER'"));
-                m.put("subjects", count("SELECT COUNT(*) FROM subjects"));
-                m.put("components", count("SELECT COUNT(*) FROM grade_components"));
-                json(ex, 200, m); return;
-            }
-
-            // ---- users ----
-            if (method.equals("GET") && path.equals("/users")) {
-                requireStaff(me); // students must not be able to list every account
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (User u : school.allUsers()) out.add(userToMap(u));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.equals("/users/search")) {
-                requireStaff(me);
-                String keyword = q.getOrDefault("q", "");
-                boolean studentsOnly = "true".equals(q.getOrDefault("students", "false"));
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (User u : school.search(keyword, studentsOnly)) out.add(userToMap(u));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.startsWith("/users/")) {
-                String id = path.substring("/users/".length());
-                requireSelfOrStaff(me, id);
-                Optional<User> u = school.find(id);
-                if (u.isEmpty()) throw new ApiException(404, "User not found.");
-                json(ex, 200, userToMap(u.get())); return;
-            }
-            if (method.equals("POST") && path.equals("/users")) {
-                if (!me.is("ADMIN")) throw new ApiException(403, "Only an admin can create users.");
-                Map<String, Object> b = body(ex);
-                String newId = auth.createUser(me.id(), str(b, "role").toUpperCase(),
-                        str(b, "name"), str(b, "subject"), str(b, "password"));
-                if (str(b, "role").equalsIgnoreCase("TEACHER")) school.ensureSubject(str(b, "subject"));
-                syncCsv();
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("status", "OK");
-                out.put("id", newId);
-                json(ex, 201, out); return;
-            }
-            if (method.equals("POST") && path.equals("/users/update")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> school.updateUser(me, str(b, "id"), str(b, "name"), str(b, "subject")));
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/users/delete")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> school.deleteUser(me, str(b, "id")));
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/users/reset-password")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> auth.resetPassword(me, str(b, "id"), str(b, "password")));
-                // a reset password must end that user's open sessions
-                String target = str(b, "id").trim();
-                sessions.entrySet().removeIf(e -> e.getValue().userId().equalsIgnoreCase(target));
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/users/change-password")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> auth.changePassword(me, str(b, "oldPassword"), str(b, "newPassword")));
-                ok(ex); return;
-            }
-
-            // ---- subjects ----
-            if (method.equals("GET") && path.equals("/subjects")) {
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (String[] s : school.subjects()) {
-                    Map<String, Object> m = new LinkedHashMap<>();
-                    m.put("name", s[0]);
-                    m.put("credits", Double.parseDouble(s[1]));
-                    out.add(m);
-                }
-                json(ex, 200, out); return;
-            }
-            if (method.equals("POST") && path.equals("/subjects")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> school.setSubjectCredits(me, str(b, "name"), num(b, "credits")));
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/subjects/delete")) {
-                if (!me.is("ADMIN")) throw new ApiException(403, "Only an admin can delete subjects.");
-                Map<String, Object> b = body(ex);
-                String subject = str(b, "name");
-                if (subject.isBlank()) throw new ApiException(400, "Subject name required.");
-                try (var ps = db.conn.prepareStatement(
-                        "SELECT COUNT(*) FROM grade_components WHERE subject = ?")) {
-                    ps.setString(1, subject);
-                    try (var rs = ps.executeQuery()) {
-                        rs.next();
-                        if (rs.getInt(1) > 0)
-                            throw new ApiException(409, "Subject still has grades. Delete those first.");
-                    }
-                    try (var del = db.conn.prepareStatement("DELETE FROM subjects WHERE name = ?")) {
-                        del.setString(1, subject);
-                        del.executeUpdate();
-                    }
-                } catch (SQLException e) { throw Database.wrap(e); }
-                syncCsv(); ok(ex); return;
-            }
-
-            // ---- grades: read ----
-            if (method.equals("GET") && path.startsWith("/grades/student/")) {
-                String rest = path.substring("/grades/student/".length());
-                if (rest.endsWith("/components")) {
-                    String id = rest.substring(0, rest.length() - "/components".length());
-                    requireSelfOrStaff(me, id);
-                    String subject = q.get("subject");
-                    List<Map<String, Object>> out = new ArrayList<>();
-                    for (GradeComponent c : school.listComponents(me, id, subject)) out.add(componentToMap(c));
-                    json(ex, 200, out); return;
-                }
-                if (rest.endsWith("/rank")) {
-                    String id = rest.substring(0, rest.length() - "/rank".length());
-                    requireSelfOrStaff(me, id);
-                    Optional<StudentRank> rank = school.rankOf(me, id);
-                    if (rank.isEmpty()) throw new ApiException(404, "No grades yet for this student.");
-                    json(ex, 200, rankToMap(rank.get())); return;
-                }
-                requireSelfOrStaff(me, rest);
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (SubjectGrade g : school.getAllSubjectGrades(me, rest)) out.add(subjectGradeToMap(g));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.equals("/components")) {
-                if (!me.is("ADMIN")) throw new ApiException(403, "Admin only.");
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (User s : school.students())
-                    for (GradeComponent c : school.listComponents(me, s.id(), null))
-                        out.add(componentToMap(c));
-                json(ex, 200, out); return;
-            }
-
-            // ---- grades: write ----
-            if (method.equals("POST") && path.equals("/grades/component/add")) {
-                Map<String, Object> b = body(ex);
-                Double w = numOpt(b, "weight");
-                double weight = w != null ? w : 1.0;
-                String comment = str(b, "comment");
-                mutate(() -> school.addComponent(me, str(b, "studentId"), str(b, "subject"),
-                        str(b, "componentName"), num(b, "score"), weight, comment));
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/grades/component/update")) {
-                Map<String, Object> b = body(ex);
-                Double w = numOpt(b, "weight");
-                String comment = str(b, "comment");
-                mutate(() -> {
-                    double weight;
-                    if (w != null) {
-                        weight = w;
-                    } else {
-                        weight = 1.0;
-                        // keep the old weight when none was sent
-                        for (GradeComponent c : school.listComponents(me, str(b, "studentId"), str(b, "subject")))
-                            if (c.componentName().equalsIgnoreCase(str(b, "componentName"))) weight = c.weight();
-                    }
-                    school.updateComponent(me, str(b, "studentId"), str(b, "subject"),
-                            str(b, "componentName"), num(b, "score"), weight, comment);
-                });
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/grades/component/delete")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> school.deleteComponent(me, str(b, "studentId"),
-                        str(b, "subject"), str(b, "componentName")));
-                ok(ex); return;
-            }
-            if (method.equals("POST") && path.equals("/grades/subject/delete")) {
-                Map<String, Object> b = body(ex);
-                mutate(() -> school.deleteSubjectGrade(me, str(b, "studentId"), str(b, "subject")));
-                ok(ex); return;
-            }
-
-            // ---- reports ----
-            if (method.equals("GET") && path.startsWith("/transcript/")) {
-                String id = path.substring("/transcript/".length());
-                requireSelfOrStaff(me, id);
-                String text = school.transcript(me, id);
-                send(ex, 200, "text/plain; charset=utf-8", text.getBytes(StandardCharsets.UTF_8));
-                return;
-            }
-            if (method.equals("GET") && path.equals("/leaderboard")) {
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (StudentRank r : school.leaderboard(me)) out.add(rankToMap(r));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.startsWith("/top/")) {
-                int n;
-                try { n = Math.max(1, Math.min(100, Integer.parseInt(path.substring("/top/".length())))); }
-                catch (NumberFormatException e) { n = 10; }
-                if (me.is("STUDENT")) n = Math.min(n, 5); // students only ever see the top 5
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (StudentRank r : school.topN(me, n)) out.add(rankToMap(r));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.equals("/honor-roll")) {
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (StudentRank r : school.honorRoll(me)) out.add(rankToMap(r));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.equals("/failing")) {
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (StudentRank r : school.failingStudents(me)) out.add(rankToMap(r));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.equals("/stats")) {
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (SubjectStat s : school.classStats(me)) out.add(statToMap(s));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.startsWith("/stats/student/")) {
-                String id = path.substring("/stats/student/".length());
-                requireSelfOrStaff(me, id);
-                List<Map<String, Object>> out = new ArrayList<>();
-                for (SubjectGrade g : school.getAllSubjectGrades(me, id)) out.add(subjectGradeToMap(g));
-                json(ex, 200, out); return;
-            }
-            if (method.equals("GET") && path.equals("/audit")) {
-                int limit;
-                try { limit = Math.max(1, Math.min(200, Integer.parseInt(q.getOrDefault("limit", "20")))); }
-                catch (NumberFormatException e) { limit = 20; }
-                json(ex, 200, school.auditTrail(me, limit)); return;
-            }
-
-            // ---- exports / dual-storage ----
-            if (method.equals("GET") && path.equals("/export/csv")) {
-                sendFile(ex, school.exportCsv(me), "text/csv"); return;
-            }
-            if (method.equals("GET") && path.equals("/export/backup")) {
-                sendFile(ex, school.backup(me), "application/sql"); return;
-            }
-            if (method.equals("POST") && path.equals("/sync/csv")) {
-                if (!me.is("ADMIN")) throw new ApiException(403, "Only an admin can sync.");
-                syncCsv();
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("status", "OK");
-                out.put("folder", csvStore.directory().toString());
-                json(ex, 200, out); return;
-            }
-            if (method.equals("POST") && path.equals("/sync/import")) {
-                if (!me.is("ADMIN")) throw new ApiException(403, "Only an admin can import.");
-                try { csvStore.importAll(db); syncCsv(); ok(ex); }
-                catch (Exception e) { throw new ApiException(500, "Import failed: " + e.getMessage()); }
-                return;
-            }
-
-            // ---- classroom: attendance, announcements, assignments, submissions ----
-            if (ClassroomApi.handle(ex, method, path, q, me)) return;
-
-            throw new ApiException(404, "Not found.");
-        } catch (ApiException e) {
-            code = e.status;
-            error(ex, e.status, e.getMessage());
-        } catch (IllegalArgumentException e) {
-            code = 400;
-            error(ex, 400, e.getMessage());
-        } catch (SecurityException e) {
-            code = 403;
-            error(ex, 403, e.getMessage());
-        } catch (Exception e) {
-            code = 500;
-            e.printStackTrace();
-            error(ex, 500, "Server error. Check the server console.");
-        } finally {
-            if (LOG_REQUESTS) {
-                long ms = System.currentTimeMillis() - start;
-                System.err.printf("%-6s %-40s %d  %dms%n",
-                        ex.getRequestMethod(), ex.getRequestURI().getPath(), code, ms);
-            }
-            ex.close();
+    private Resp serveStatic(String path) throws IOException {
+        if (publicDir == null) {
+            if (path.equals("/")) return Resp.json(200, map("name", "Student Management API", "status", "ok",
+                    "hint", "Open /api/health to test the connection."));
+            return Resp.json(404, map("error", "Not found: " + path));
         }
+        String rel = path.equals("/") ? "index.html" : path.substring(1);
+        Path f = publicDir.resolve(rel).normalize();
+        if (!f.startsWith(publicDir) || !Files.isRegularFile(f))
+            return new Resp(404, "text/plain; charset=utf-8", ("Not found: " + path).getBytes(StandardCharsets.UTF_8), Map.of());
+        String name = f.getFileName().toString().toLowerCase();
+        String type = name.endsWith(".html") ? "text/html; charset=utf-8"
+                : name.endsWith(".js") ? "application/javascript; charset=utf-8"
+                : name.endsWith(".css") ? "text/css; charset=utf-8"
+                : name.endsWith(".json") ? "application/json; charset=utf-8"
+                : name.endsWith(".svg") ? "image/svg+xml"
+                : name.endsWith(".png") ? "image/png"
+                : name.endsWith(".ico") ? "image/x-icon" : "application/octet-stream";
+        return new Resp(200, type, Files.readAllBytes(f), Map.of("Cache-Control", "no-cache"));
     }
 
-    static int count(String sql) {
-        try (var st = db.conn.createStatement(); var rs = st.executeQuery(sql)) {
-            rs.next();
-            return rs.getInt(1);
-        } catch (SQLException e) { throw Database.wrap(e); }
-    }
-
-    // ================================================================
-    //  Login + rate limit
-    // ================================================================
-    static void login(HttpExchange ex) throws IOException {
-        String ip = ex.getRemoteAddress() == null ? "?" : ex.getRemoteAddress().getAddress().getHostAddress();
-        if (!allowLogin(ip))
-            throw new ApiException(429, "Too many attempts. Try again in a minute.");
-
-        Map<String, Object> b = body(ex);
-        String id = str(b, "id");
-        String password = str(b, "password");
-        if (id.isBlank() || password.isEmpty()) throw new ApiException(400, "Enter your ID and password.");
-        AuthService.LoginResult r = auth.login(id, password);
-        syncCsv();
-        switch (r.status()) {
-            case OK -> {
-                byte[] raw = new byte[32];
-                RANDOM.nextBytes(raw);
-                String tok = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
-                long now = System.currentTimeMillis();
-                sessions.values().removeIf(s -> s.expires() < now); // forget expired sessions
-                sessions.put(tok, new Session(r.user().id(), now + SESSION_MS));
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("status", "OK");
-                out.put("token", tok);
-                out.put("user", userToMap(r.user()));
-                json(ex, 200, out);
-            }
-            case LOCKED -> error(ex, 423, "Account locked for " + AuthService.lockMinutes() + " minutes.");
-            default -> error(ex, 401, "Wrong ID or password.");
-        }
-    }
-
-    static boolean allowLogin(String ip) {
-        long now = System.currentTimeMillis();
-        Deque<Long> q = loginHits.computeIfAbsent(ip, k -> new ArrayDeque<>());
-        synchronized (q) {
-            while (!q.isEmpty() && now - q.peekFirst() > LOGIN_WINDOW_MS) q.pollFirst();
-            if (q.size() >= LOGIN_RATE_LIMIT) return false;
-            q.addLast(now);
-            return true;
-        }
-    }
-
-    // ================================================================
-    //  Sessions
-    // ================================================================
-    static String token(HttpExchange ex) {
-        String h = ex.getRequestHeaders().getFirst("Authorization");
-        return h != null && h.startsWith("Bearer ") ? h.substring(7).trim() : null;
-    }
-
-    static User authenticate(HttpExchange ex) {
-        String t = token(ex);
-        Session s = t == null ? null : sessions.get(t);
-        if (s == null || s.expires() < System.currentTimeMillis()) {
-            if (t != null) sessions.remove(t);
-            throw new ApiException(401, "Please log in.");
-        }
-        Optional<User> u = school.find(s.userId());
-        if (u.isEmpty()) {
-            sessions.remove(t);
-            throw new ApiException(401, "Account no longer exists.");
-        }
-        return u.get();
-    }
-
-    // ================================================================
-    //  Record -> Map
-    // ================================================================
-    static Map<String, Object> userToMap(User u) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("id", u.id());
-        m.put("name", u.name());
-        m.put("role", u.role());
-        m.put("subject", u.subject());
-        return m;
-    }
-    static Map<String, Object> componentToMap(GradeComponent c) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("id", c.id());
-        m.put("studentId", c.studentId());
-        m.put("subject", c.subject());
-        m.put("componentName", c.componentName());
-        m.put("score", c.score());
-        m.put("weight", c.weight());
-        m.put("gradedBy", c.gradedBy());
-        m.put("updatedAt", c.updatedAt());
-        m.put("comment", c.comment());
-        return m;
-    }
-    static Map<String, Object> subjectGradeToMap(SubjectGrade g) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("subject", g.subject());
-        m.put("score", g.score());
-        m.put("letter", g.letter());
-        m.put("result", g.result());
-        m.put("credits", g.credits());
-        m.put("gpaPoints", g.gpaPoints());
-        m.put("componentCount", g.componentCount());
-        return m;
-    }
-    static Map<String, Object> rankToMap(StudentRank r) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("rank", r.rank());
-        m.put("studentId", r.studentId());
-        m.put("name", r.name());
-        m.put("average", r.average());
-        m.put("gpa", r.gpa());
-        m.put("subjectCount", r.subjectCount());
-        return m;
-    }
-    static Map<String, Object> statToMap(SubjectStat s) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("subject", s.subject());
-        m.put("count", s.count());
-        m.put("average", s.average());
-        m.put("median", s.median());
-        m.put("stdDev", s.stdDev());
-        m.put("min", s.min());
-        m.put("max", s.max());
-        m.put("passed", s.passed());
-        m.put("passRate", s.passRate());
-        return m;
-    }
-
-    // ================================================================
-    //  HTTP helpers
-    // ================================================================
-    static void cors(HttpExchange ex) {
+    private void send(HttpExchange ex, Resp r) throws IOException {
         var h = ex.getResponseHeaders();
-        h.set("Access-Control-Allow-Origin", "*");
-        h.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
-        h.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        h.set("Access-Control-Allow-Origin", allowedOrigin);
+        h.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+        h.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
         h.set("Access-Control-Expose-Headers", "Content-Disposition");
-        h.set("Cache-Control", "no-store");
-    }
-
-    static void securityHeaders(HttpExchange ex) {
-        var h = ex.getResponseHeaders();
         h.set("X-Content-Type-Options", "nosniff");
-        h.set("X-Frame-Options", "SAMEORIGIN");
-        h.set("Referrer-Policy", "no-referrer");
+        h.set("Content-Type", r.type());
+        if (r.headers() != null) r.headers().forEach(h::set);
+        boolean head = ex.getRequestMethod().equalsIgnoreCase("HEAD");
+        if (r.status() == 204 || head) {
+            ex.sendResponseHeaders(r.status(), -1);
+        } else {
+            ex.sendResponseHeaders(r.status(), r.body().length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(r.body()); }
+        }
+        ex.close();
     }
 
-    static Map<String, String> query(String raw) {
-        Map<String, String> m = new HashMap<>();
-        if (raw == null) return m;
-        for (String pair : raw.split("&")) {
-            int i = pair.indexOf('=');
-            if (i > 0) m.put(URLDecoder.decode(pair.substring(0, i), StandardCharsets.UTF_8),
-                    URLDecoder.decode(pair.substring(i + 1), StandardCharsets.UTF_8));
+    private static Map<String, String> parseQuery(String raw) {
+        Map<String, String> m = new LinkedHashMap<>();
+        if (raw == null || raw.isEmpty()) return m;
+        for (String part : raw.split("&")) {
+            int i = part.indexOf('=');
+            String k = URLDecoder.decode(i < 0 ? part : part.substring(0, i), StandardCharsets.UTF_8);
+            String v = i < 0 ? "" : URLDecoder.decode(part.substring(i + 1), StandardCharsets.UTF_8);
+            m.put(k, v);
         }
         return m;
-    }
-
-    static Map<String, Object> body(HttpExchange ex) throws IOException {
-        byte[] raw = ex.getRequestBody().readNBytes(262_145);
-        if (raw.length > 262_144) throw new ApiException(413, "Request too large.");
-        if (raw.length == 0) return new HashMap<>();
-        return Json.parseObject(new String(raw, StandardCharsets.UTF_8));
-    }
-
-    static String str(Map<String, Object> b, String key) {
-        Object v = b.get(key);
-        return v == null ? "" : String.valueOf(v);
-    }
-    static double num(Map<String, Object> b, String key) {
-        Object v = b.get(key);
-        if (v instanceof Number n) return n.doubleValue();
-        if (v instanceof String s) {
-            try { return Double.parseDouble(s.trim()); } catch (NumberFormatException ignored) {}
-        }
-        throw new IllegalArgumentException(key + " must be a number.");
-    }
-    static Double numOpt(Map<String, Object> b, String key) {
-        Object v = b.get(key);
-        if (v == null) return null;
-        if (v instanceof Number n) return n.doubleValue();
-        if (v instanceof String s) {
-            if (s.isBlank()) return null;
-            try { return Double.parseDouble(s.trim()); } catch (NumberFormatException ignored) { return null; }
-        }
-        return null;
-    }
-
-    static void ok(HttpExchange ex) throws IOException {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("status", "OK");
-        json(ex, 200, m);
-    }
-    static void error(HttpExchange ex, int status, String message) throws IOException {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("status", "ERROR");
-        m.put("message", message == null ? "Error" : message);
-        json(ex, status, m);
-    }
-    static void json(HttpExchange ex, int status, Object body) throws IOException {
-        securityHeaders(ex);
-        send(ex, status, "application/json; charset=utf-8",
-                Json.write(body).getBytes(StandardCharsets.UTF_8));
-    }
-    static void send(HttpExchange ex, int status, String type, byte[] data) throws IOException {
-        ex.getResponseHeaders().set("Content-Type", type);
-        ex.sendResponseHeaders(status, data.length);
-        try (var os = ex.getResponseBody()) { os.write(data); }
-    }
-    static void sendFile(HttpExchange ex, Path file, String type) throws IOException {
-        ex.getResponseHeaders().set("Content-Disposition",
-                "attachment; filename=\"" + file.getFileName() + "\"");
-        send(ex, 200, type + "; charset=utf-8", Files.readAllBytes(file));
-    }
-
-    // ================================================================
-    //  Static file handler: whitelisted extensions, no path tricks
-    // ================================================================
-    static void handleStatic(HttpExchange ex) throws IOException {
-        try {
-            if (!ex.getRequestMethod().equals("GET")) { notFound(ex); return; }
-            String p = ex.getRequestURI().getPath();
-            if (p.equals("/")) p = "/index.html";
-            if (p.equals("/favicon.ico")) { ex.sendResponseHeaders(204, -1); return; }
-
-            String name = p.startsWith("/") ? p.substring(1) : p;
-            if (name.contains("..") || name.contains("\\")) { notFound(ex); return; }
-
-            int dot = name.lastIndexOf('.');
-            if (dot < 0) { notFound(ex); return; }
-            String ext = name.substring(dot + 1).toLowerCase();
-            if (!STATIC_EXT.contains(ext)) { notFound(ex); return; }
-
-            Path file = Path.of(name).toAbsolutePath().normalize();
-            Path base = Path.of(".").toAbsolutePath().normalize();
-            if (!file.startsWith(base)) { notFound(ex); return; }
-            if (!Files.isRegularFile(file)) { notFound(ex); return; }
-
-            String mime = switch (ext) {
-                case "html" -> "text/html; charset=utf-8";
-                case "js"   -> "text/javascript; charset=utf-8";
-                case "css"  -> "text/css; charset=utf-8";
-                case "svg"  -> "image/svg+xml";
-                case "png"  -> "image/png";
-                case "ico"  -> "image/x-icon";
-                case "woff2"-> "font/woff2";
-                default     -> "application/octet-stream";
-            };
-            securityHeaders(ex);
-            ex.getResponseHeaders().set("Cache-Control", "no-cache");
-            send(ex, 200, mime, Files.readAllBytes(file));
-        } finally {
-            ex.close();
-        }
-    }
-
-    static void notFound(HttpExchange ex) throws IOException {
-        send(ex, 404, "text/plain; charset=utf-8", "Not found".getBytes(StandardCharsets.UTF_8));
-    }
-
-    // ================================================================
-    //  Tiny JSON (objects, arrays, strings, numbers, booleans, null)
-    // ================================================================
-    static final class Json {
-        private final String s;
-        private int i;
-        private Json(String s) { this.s = s; }
-
-        static Map<String, Object> parseObject(String text) {
-            try {
-                Json j = new Json(text);
-                j.ws();
-                Map<String, Object> m = j.object();
-                j.ws();
-                if (j.i != j.s.length()) throw new IllegalArgumentException();
-                return m;
-            } catch (RuntimeException e) {
-                throw new IllegalArgumentException("Invalid JSON request.");
-            }
-        }
-
-        private void ws() { while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++; }
-        private void expect(char c) { if (s.charAt(i++) != c) throw new IllegalArgumentException(); }
-
-        private Map<String, Object> object() {
-            Map<String, Object> m = new HashMap<>();
-            expect('{');
-            ws();
-            if (s.charAt(i) == '}') { i++; return m; }
-            while (true) {
-                ws();
-                String k = string();
-                ws();
-                expect(':');
-                m.put(k, value());
-                ws();
-                char c = s.charAt(i++);
-                if (c == '}') return m;
-                if (c != ',') throw new IllegalArgumentException();
-            }
-        }
-
-        private List<Object> array() {
-            List<Object> l = new ArrayList<>();
-            expect('[');
-            ws();
-            if (s.charAt(i) == ']') { i++; return l; }
-            while (true) {
-                l.add(value());
-                ws();
-                char c = s.charAt(i++);
-                if (c == ']') return l;
-                if (c != ',') throw new IllegalArgumentException();
-            }
-        }
-
-        private Object value() {
-            ws();
-            char c = s.charAt(i);
-            if (c == '"') return string();
-            if (c == '{') return object();
-            if (c == '[') return array();
-            if (s.startsWith("true", i))  { i += 4; return Boolean.TRUE; }
-            if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
-            if (s.startsWith("null", i))  { i += 4; return null; }
-            int start = i;
-            while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) i++;
-            return Double.parseDouble(s.substring(start, i));
-        }
-
-        private String string() {
-            expect('"');
-            StringBuilder sb = new StringBuilder();
-            while (true) {
-                char c = s.charAt(i++);
-                if (c == '"') return sb.toString();
-                if (c != '\\') { sb.append(c); continue; }
-                char e = s.charAt(i++);
-                switch (e) {
-                    case 'n' -> sb.append('\n');
-                    case 't' -> sb.append('\t');
-                    case 'r' -> sb.append('\r');
-                    case 'b' -> sb.append('\b');
-                    case 'f' -> sb.append('\f');
-                    case 'u' -> { sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; }
-                    default -> sb.append(e);
-                }
-            }
-        }
-
-        static String write(Object o) {
-            StringBuilder sb = new StringBuilder();
-            put(sb, o);
-            return sb.toString();
-        }
-        private static void put(StringBuilder sb, Object o) {
-            if (o == null) sb.append("null");
-            else if (o instanceof String str) quote(sb, str);
-            else if (o instanceof Double d && (d.isNaN() || d.isInfinite())) sb.append("null");
-            else if (o instanceof Number || o instanceof Boolean) sb.append(o);
-            else if (o instanceof Map<?, ?> m) {
-                sb.append('{');
-                boolean first = true;
-                for (Map.Entry<?, ?> e : m.entrySet()) {
-                    if (!first) sb.append(',');
-                    first = false;
-                    quote(sb, String.valueOf(e.getKey()));
-                    sb.append(':');
-                    put(sb, e.getValue());
-                }
-                sb.append('}');
-            } else if (o instanceof Collection<?> c) {
-                sb.append('[');
-                boolean first = true;
-                for (Object item : c) {
-                    if (!first) sb.append(',');
-                    first = false;
-                    put(sb, item);
-                }
-                sb.append(']');
-            } else quote(sb, o.toString());
-        }
-        private static void quote(StringBuilder sb, String v) {
-            sb.append('"');
-            for (char c : v.toCharArray()) {
-                switch (c) {
-                    case '"'  -> sb.append("\\\"");
-                    case '\\' -> sb.append("\\\\");
-                    case '\n' -> sb.append("\\n");
-                    case '\r' -> sb.append("\\r");
-                    case '\t' -> sb.append("\\t");
-                    default -> {
-                        if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
-                        else sb.append(c);
-                    }
-                }
-            }
-            sb.append('"');
-        }
     }
 }
