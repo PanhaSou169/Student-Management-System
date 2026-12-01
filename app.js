@@ -286,7 +286,7 @@
           setStatus('⚠ The website cannot reach the backend (HTTP ' + res.status + '). Put your real backend link in config.js (SMS_API_BASE), redeploy, and check that ' +
             shown + '/api/health opens.', 'error');
         } else {
-          setStatus('⚠ The backend answered but reports a problem: ' + (data.error || ('HTTP ' + res.status)), 'error');
+          setStatus('⚠ The backend answered but reports a problem: ' + (data.error || data.message || ('HTTP ' + res.status)), 'error');
         }
         return false;
       });
