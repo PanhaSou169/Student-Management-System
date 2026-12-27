@@ -2,9 +2,13 @@
 
 ## Run locally from VS Code
 
-Start MySQL, then run `run-browser.bat` from the VS Code terminal. Enter the
-MySQL password when prompted. The browser opens after the API and database are
-ready. Keep the terminal open while using the app.
+Start MySQL, then run `run-browser.bat` from the VS Code terminal. It prompts
+for the MySQL password without displaying it, then starts the API using the
+defaults `127.0.0.1:3306`, database `student_db`, and user `root`. The password
+is only used for that run and is not saved. Open the URL printed by the script
+after the API starts, and keep the terminal open while using the app. Set the
+`SMS_DB_*` or `MYSQL*` environment variables first if your connection settings
+differ from those defaults.
 
 ## Deploy the web app to Vercel
 
@@ -16,13 +20,14 @@ MySQL database.
 
 1. Deploy this folder's `Dockerfile` as the backend service. Configure its
    database environment variables there. The server accepts
-   `MYSQL_URL` or `DATABASE_URL`, or `MYSQLHOST`, `MYSQLPORT`, `MYSQLUSER`,
+   `MYSQL_URL` (preferred) or `DATABASE_URL` (using a `mysql://` or
+   `mariadb://` URL), or `MYSQLHOST`, `MYSQLPORT`, `MYSQLUSER`,
    `MYSQLPASSWORD`, and `MYSQLDATABASE`. Set `SMS_ADMIN_PASSWORD` on first
    startup if the database has no admin account; use at least 8 characters,
    including a letter and a digit.
 2. Confirm the backend is healthy by opening
    `https://your-api.example.com/api/health` and checking that it reports
-   `"status": "OK"`.
+   `"status": "ok"`.
 3. Import the repository into Vercel and set the project root to this `Java`
    folder. Use the `Other` framework preset and leave the build command empty;
    the static files and `api/[...path].js` function are deployed directly.
@@ -36,6 +41,11 @@ MySQL database.
    database credentials in frontend files.
 5. Open the Vercel deployment URL. The web client sends `/api/*` requests to
    the Vercel function, which forwards them to the Java backend.
+
+If the page reports HTTP 503 from the backend, open the backend's
+`/api/health` URL directly and check the backend logs and database environment
+variables. The backend must use a reachable MySQL database; if the host only
+provides `DATABASE_URL`, it must be a `mysql://` or `mariadb://` URL.
 
 The backend and MySQL database must remain running and reachable by each other.
 Do not put database passwords in Vercel's frontend files or in
