@@ -1,1 +1,0 @@
-DEAN_LIST_MIN
