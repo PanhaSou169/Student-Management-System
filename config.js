@@ -10,4 +10,4 @@
        Then check that   https://your-backend.up.railway.app/api/health   opens
        in the browser and shows {"status":"ok",...}
    ===================================================================== */
-window.SMS_API_BASE = "";
+//window.SMS_API_BASE = "";
