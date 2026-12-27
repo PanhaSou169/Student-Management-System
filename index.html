@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Student Management System</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("sms_theme");
+          if (t === "light" || t === "dark") {
+            document.documentElement.setAttribute("data-theme", t);
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- ====================== LOGIN ====================== -->
+    <div id="login-view">
+      <form class="login-card" id="login-form" autocomplete="on">
+        <div class="login-logo">
+          <div class="login-mark" aria-hidden="true">🎓</div>
+          <h1>Student Management</h1>
+          <p>Sign in to your academic workspace</p>
+        </div>
+        <div class="field">
+          <label for="login-id">User ID</label>
+          <input
+            class="input"
+            id="login-id"
+            name="username"
+            autocomplete="username"
+            required
+            placeholder="A001"
+          />
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input
+            class="input"
+            type="password"
+            id="login-password"
+            name="password"
+            autocomplete="current-password"
+            required
+            placeholder="••••••••"
+          />
+        </div>
+        <button class="btn btn-primary btn-block" type="submit" id="login-btn">
+          Sign in
+        </button>
+        <div id="login-status">Starting…</div>
+      </form>
+    </div>
+
+    <!-- ====================== APP ====================== -->
+    <div id="app-view" hidden>
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <div class="brand-row">
+            <span class="brand-mark" aria-hidden="true">🎓</span>
+            <div class="brand-text">
+              <h2>Student MS</h2>
+              <p id="brand-sub">Dashboard</p>
+            </div>
+          </div>
+        </div>
+        <nav id="nav"></nav>
+        <div class="sidebar-footer">
+          <button class="nav-item nav-logout" id="logout-btn">
+            <span class="nav-icon">↪</span>
+            Sign out
+          </button>
+        </div>
+      </aside>
+      <main class="main">
+        <header class="topbar">
+          <div class="topbar-heading">
+            <h1 id="page-title">Dashboard</h1>
+            <p class="topbar-sub" id="page-subtitle">Overview &amp; quick insights</p>
+          </div>
+          <div class="topbar-actions">
+            <button
+              type="button"
+              class="icon-btn"
+              id="theme-toggle"
+              title="Switch light / dark theme"
+              aria-label="Switch theme"
+            >
+              ☀️
+            </button>
+            <div class="user-chip">
+              <div class="avatar" id="user-avatar">?</div>
+              <span id="user-name">—</span>
+              <span class="badge" id="user-role">—</span>
+            </div>
+          </div>
+        </header>
+        <div class="content" id="content"></div>
+      </main>
+    </div>
+
+    <div id="modal-root"><div class="modal" id="modal-content"></div></div>
+    <div id="toast-root"></div>
+
+    <noscript>This app needs JavaScript.</noscript>
+
+    <script>
+      /* If app.js never starts, tell the user why instead of failing silently */
+      setTimeout(function () {
+        if (window.__smsReady) return;
+        var s = document.getElementById("login-status");
+        s.style.color = "#fca5a5";
+        s.textContent =
+          "⚠ app.js failed to start. Press F12 → Console and read the red error.";
+      }, 2500);
+    </script>
+    <!-- order matters: config.js, then app.js, then features.js -->
+    <script src="config.js"></script>
+    <script src="app.js"></script>
+    <script src="features.js"></script>
+  </body>
+</html>
